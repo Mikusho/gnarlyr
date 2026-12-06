@@ -140,11 +140,11 @@ static int brightness_current(const void *context)
 
 static const char *brightness_label(const void *context, int index)
 {
-    SettingsContext *settings = (SettingsContext *)context;
-    StringBuilder builder = string_builder_make(settings->brightness_text,
-                                                sizeof settings->brightness_text);
+    (void)context;
+    static char text[4];
+    StringBuilder builder = string_builder_make(text, sizeof text);
     string_builder_append_unsigned(&builder, (uint32_t)(index + SETTINGS_BRIGHTNESS_MIN));
-    return settings->brightness_text;
+    return text;
 }
 
 static void brightness_choose(void *context, int index)
