@@ -79,7 +79,7 @@ enum {
     VIEW_STAMP_MINUTE_S = 60,
     RESCAN_PROGRESS_MS = 250,
     COVERS_IDLE_MS = 3000,
-    COVERS_PAUSED_MS = 60000,
+    COVERS_PAUSED_MS = 35000,
     NOTICE_TEXT_CAPACITY = 64,
     NOTICE_MESSAGE_CAPACITY = 160,
     TOAST_TEXT_CAPACITY = 64,
@@ -146,6 +146,7 @@ typedef struct AppState {
     bool library_rebuilt;
     uint8_t rescan_stops;
     bool covers_pending;
+    bool covers_requested;
     bool rescan_manual;
     uint16_t covers_album;
     bool language_requested;
@@ -256,15 +257,16 @@ static void apply_orientation(Orientation orientation)
 
 static Key oriented_key(HalKeyTransition transition)
 {
+    bool *swapped = &app.rocker_swapped[transition.key];
     if (transition.pressed) {
+        const Screen *screen = top_screen();
         Orientation orientation = app.settings.settings.orientation;
-        bool changes_volume = top_screen()->hold_volume_keys;
-        app.rocker_swapped[transition.key] = app.display_on &&
-                                             top_screen()->keys != SCREEN_KEYS_TEST &&
-                                             (changes_volume ? rocker_volume_swapped_in(orientation)
-                                                             : rocker_swapped_in(orientation));
+        bool changes_volume = (bool)(!app.display_on | screen->hold_volume_keys);
+        *swapped = screen->keys != SCREEN_KEYS_TEST &&
+                   (changes_volume ? rocker_volume_swapped_in(orientation)
+                                   : rocker_swapped_in(orientation));
     }
-    return rocker_key(transition.key, app.rocker_swapped[transition.key]);
+    return rocker_key(transition.key, *swapped);
 }
 
 static void run_player_command(NowPlayingCommand command);
@@ -588,6 +590,19 @@ static void cancel_discovery(void)
     }
 }
 
+static void cancel_export(void)
+{
+    if ((app.screens.bound_modules & (1u << SCREEN_MODULE_LISTENING)) == 0 ||
+        top_screen() != &app.screens.modules.listening.listening.screen) {
+        return;
+    }
+    const ListeningModuleEntry *module =
+        (const ListeningModuleEntry *)screen_modules_use(&app.screens, SCREEN_MODULE_LISTENING);
+    if (module != NULL) {
+        module->cancel(&app.screens);
+    }
+}
+
 static const Settings *preview_settings(void)
 {
     if ((app.screens.bound_modules & (1u << SCREEN_MODULE_SETTINGS)) != 0) {
@@ -612,6 +627,7 @@ static void cancel_edits(void)
 {
     screen_modules_cancel_previews(&app.screens);
     cancel_discovery();
+    cancel_export();
     if (mixtape_busy()) {
         const ViewsModuleEntry *module =
             (const ViewsModuleEntry *)screen_modules_use(&app.screens, SCREEN_MODULE_VIEWS);
@@ -669,6 +685,7 @@ static void start_charging(void)
     if (player_status(&app.player).state == PLAYER_PLAYING) {
         player_toggle_pause(&app.player);
     }
+    power_policy_cancel_sleep_timer(&app.power);
     player_release_output(&app.player);
     bluetooth_link_sleep(&app.bluetooth);
     app.goodbye_text = STR_GOODBYE;
@@ -841,8 +858,7 @@ static bool opens_now_playing(KeyEvent event)
 
 static ScreenAction now_playing_action(void)
 {
-    return top_screen() == &app.screens.modules.playing.up_next.screen ||
-                   screen_stack_below_top(&app.stack) == &app.screens.now_playing.screen
+    return screen_stack_below_top(&app.stack) == &app.screens.now_playing.screen
                ? screen_action_pop()
                : screen_action_push(&app.screens.now_playing.screen);
 }
@@ -987,6 +1003,9 @@ static bool apply_action(ScreenAction action, uint32_t now_ms)
         next != NULL ? screen_modules_of(&app.screens, next) : SCREEN_MODULE_NONE;
     if (mixtape_busy() && next_module != SCREEN_MODULE_NONE && next_module != SCREEN_MODULE_VIEWS) {
         cancel_edits();
+    }
+    if (next_module != SCREEN_MODULE_NONE && next_module != SCREEN_MODULE_LISTENING) {
+        cancel_export();
     }
     if (discovery_is_top() &&
         ((next != NULL && next != &app.screens.modules.library.discovery.screen) ||
@@ -1298,6 +1317,9 @@ static void update_power(uint32_t now_ms)
         return;
     }
     standby_follow(&app.standby, &app.power, &app.settings.settings);
+    if (!app.power.sleep_timer_active) {
+        player_set_stop_after_track(&app.player, false);
+    }
     Screen *visible = app.power.display_on ? top_screen() : NULL;
     follow_bluetooth_browsing(visible, now_ms);
     if (app.power.display_on == app.display_on) {
@@ -1597,29 +1619,38 @@ static StripRenderer frame_renderer(Rect area, bool drawer_paints_everything)
     };
 }
 
-static void render(FrameDrawer drawer, bool drawer_paints_everything)
-{
-    StripRenderer renderer = frame_renderer(whole_screen(), drawer_paints_everything);
-    FrameSink sink = {.write = write_to_display, .context = NULL};
-    for (int band = 0; band <= MARQUEE_BAND_COUNT; band++) {
-        bool full = band == MARQUEE_BAND_COUNT;
-        if (full ? app.band_mask == 0 : (app.band_mask >> band & 1u) != 0) {
-            if (!full) {
-                renderer.area.y = app.bands[band].y;
-                renderer.area.height = app.bands[band].height;
-            }
-            strip_renderer_render(&renderer, drawer, sink);
-        }
-    }
-    hal_display_present();
-}
-
 static void send_motion(void *context, Rect area, const Color *pixels)
 {
     (void)context;
     hal_audio_service();
     hal_bluetooth_service();
     hal_display_write(area.x, area.y, area.width, area.height, pixels);
+}
+
+static void render(FrameDrawer drawer, bool drawer_paints_everything)
+{
+    for (int band = 0; band <= MARQUEE_BAND_COUNT; band++) {
+        bool full = band == MARQUEE_BAND_COUNT;
+        if (full ? app.band_mask == 0 : (app.band_mask >> band & 1u) != 0) {
+            Rect area = full ? whole_screen() : app.bands[band];
+            bool direct =
+                !full && (area.x >= HAL_DISPLAY_SHORT_SIDE || area.y >= HAL_DISPLAY_SHORT_SIDE);
+            if (!full && !direct) {
+                area.x = 0;
+                area.width = whole_screen().width;
+            }
+            if (direct) {
+                for (int row = area.y < 0 ? 0 : area.y;
+                     row < area.y + area.height && row < HAL_DISPLAY_LONG_SIDE; row++) {
+                    row_hashes[row] = 0;
+                }
+            }
+            StripRenderer renderer = frame_renderer(area, !direct && drawer_paints_everything);
+            FrameSink sink = {.write = direct ? send_motion : write_to_display, .context = NULL};
+            strip_renderer_render(&renderer, drawer, sink);
+        }
+    }
+    hal_display_present();
 }
 
 static void render_area(Rect area, FrameDrawer drawer)
@@ -1657,7 +1688,7 @@ static void animate(FrameDrawer drawer, const void *owner, bool visible, uint32_
 {
     NowPlayingScreen *playing = &app.screens.now_playing;
     if (owner == &playing->screen &&
-        settings_now_playing_style(&app.settings.settings) != NOW_PLAYING_COVER &&
+        settings_now_playing_uses_stage(settings_now_playing_style(&app.settings.settings)) &&
         now_playing_owned() && playing->config.cassette_animate != NULL) {
         app.render_wanted |= playing->config.cassette_animate(playing, &app.frame_diff, visible);
         return;
@@ -1776,6 +1807,7 @@ CORE_COLD static void build_screens(uint32_t now_ms)
         .toast = &app.toast,
         .covers = &app.covers,
         .rescan_requested = &app.rescan_full,
+        .covers_requested = &app.covers_requested,
         .language_requested = &app.language_requested,
         .bluetooth = &app.bluetooth,
         .listening = &app.listening,
@@ -1819,6 +1851,16 @@ static void change_language(uint32_t now_ms)
     }
 }
 
+CORE_COLD static void load_unread_stores(void)
+{
+    if (app.favorites.unread) {
+        favorites_store_load(&app.favorites, &app.library.library);
+    }
+    if (app.spoken.unread) {
+        spoken_store_load(&app.spoken, &app.library.library);
+    }
+}
+
 CORE_COLD static void report_card_files(CardFilesReport files, uint32_t now_ms)
 {
     if (files.headphones_created && app.headphones.load == STORE_UNREADABLE) {
@@ -1832,6 +1874,7 @@ CORE_COLD static void report_card_files(CardFilesReport files, uint32_t now_ms)
         toast_show(&app.toast, i18n_text(STR_STORAGE_FULL), now_ms);
         debug_loop_event(DEBUG_EVENT_STORAGE, DEBUG_STORAGE_FULL);
     }
+    load_unread_stores();
     CardStartScan scan =
         card_files_start_scan(files.library_created, app.library.available, app.library_rebuilt);
     if (scan.checked) {
@@ -1954,7 +1997,8 @@ void app_release_usb_glyphs(void)
     }
 }
 
-static void show_rescan_count(bool first, StringId pattern, uint32_t count)
+static void show_work_count(bool first, StringId title, StringId pattern, uint32_t count,
+                            uint32_t second)
 {
     static uint32_t shown_ms;
     uint32_t now_ms = hal_clock_milliseconds();
@@ -1966,19 +2010,25 @@ static void show_rescan_count(bool first, StringId pattern, uint32_t count)
     shown_ms = now_ms;
     char text[NOTICE_TEXT_CAPACITY];
     StringBuilder builder = string_builder_make(text, sizeof text);
-    i18n_format_counts(&builder, pattern, count, 0);
-    app_show_notice(i18n_text(STR_SCANNING), text);
+    i18n_format_counts(&builder, pattern, count, second);
+    app_show_notice(i18n_text(title), text);
 }
 
 static void show_rescan_progress(uint32_t files, uint32_t tracks)
 {
-    show_rescan_count(files <= 1, STR_SCAN_TRACKS, tracks);
+    show_work_count(files <= 1, STR_SCANNING, STR_SCAN_TRACKS, tracks, 0);
 }
 
 static void show_build_progress(uint32_t phase, uint32_t percent)
 {
     static const StringId PHASE_TEXT[] = {STR_SCAN_SORTING, STR_SCAN_PLAYLISTS, STR_SCAN_SAVING};
-    show_rescan_count(percent == 0, PHASE_TEXT[phase % 3u], percent);
+    show_work_count(percent == 0, STR_SCANNING, PHASE_TEXT[phase % 3u], percent, 0);
+}
+
+CORE_COLD static void show_cover_progress(uint32_t done, uint32_t total)
+{
+    show_work_count(done == 0 || done == total, STR_BUILDING_COVERS, STR_COVERS_PROGRESS, done,
+                    total);
 }
 
 static void explain_refusals(uint32_t now_ms)
@@ -2007,6 +2057,32 @@ __attribute__((noinline)) static void log_scan(DebugScanPhase phase, uint32_t nu
                      (uint32_t)phase << DEBUG_SCAN_PHASE_SHIFT | (number & DEBUG_SCAN_NUMBER_MASK));
 }
 
+CORE_COLD static RescanOutcome run_covers_pass(uint32_t first_album,
+                                               void (*progress)(uint32_t done, uint32_t total))
+{
+    if (app.player.loaded) {
+        app_release_audio();
+    }
+    hal_audio_release();
+    hal_system_set_clock_mhz(WORK_CLOCK_MHZ);
+    log_scan(DEBUG_SCAN_COVERS, first_album);
+    RescanOutcome outcome = library_rescan_covers(first_album, progress);
+    use_wanted_clock();
+    app.covers_album = (uint16_t)outcome.covers.next_album;
+    bool stopped = outcome.cover_result == SCAN_STOPPED;
+    app.covers_pending = stopped;
+    log_scan(stopped ? DEBUG_SCAN_COVERS_STOPPED : DEBUG_SCAN_COVERS_DONE,
+             stopped ? app.covers_album : outcome.covers.covers);
+    cover_cache_open(&app.covers, &app.library.library);
+    uint32_t now_ms = hal_clock_milliseconds();
+    if (stopped) {
+        app.power.last_activity_ms = now_ms;
+    }
+    settle_screens(now_ms);
+    app.render_wanted = true;
+    return outcome;
+}
+
 static void continue_covers(uint32_t now_ms)
 {
     bool idle = deadline_elapsed(now_ms, app.power.last_activity_ms, COVERS_IDLE_MS);
@@ -2017,21 +2093,28 @@ static void continue_covers(uint32_t now_ms)
         hal_system_usb_connect_pending()) {
         return;
     }
-    if (app.player.loaded) {
-        app_release_audio();
+    (void)run_covers_pass(app.covers_album, NULL);
+}
+
+CORE_COLD static void run_covers_manual(void)
+{
+    app.covers_requested = false;
+    show_working_notice(STR_BUILDING_COVERS, i18n_text(STR_SCAN_STARTING), WIRE_SHAPE_DISC);
+    RescanOutcome outcome =
+        run_covers_pass(app.covers_pending ? app.covers_album : 0, show_cover_progress);
+    char message[TOAST_TEXT_CAPACITY];
+    const char *text = message;
+    if (outcome.cover_result == SCAN_OK) {
+        StringBuilder builder = string_builder_make(message, sizeof message);
+        i18n_format_counts(&builder, STR_COVERS_BUILT, outcome.covers.covers, 0);
+    } else if (outcome.cover_result == SCAN_STOPPED) {
+        text = i18n_text(STR_COVERS_PAUSED);
+    } else {
+        RescanOutcome failed = {.result = outcome.cover_result};
+        text = library_rescan_message(failed, message, sizeof message);
     }
-    hal_system_set_clock_mhz(WORK_CLOCK_MHZ);
-    log_scan(DEBUG_SCAN_COVERS, app.covers_album);
-    RescanOutcome outcome = library_rescan_covers(app.covers_album);
-    use_wanted_clock();
-    app.covers_album = (uint16_t)outcome.covers.next_album;
-    bool stopped = outcome.cover_result == SCAN_STOPPED;
-    app.covers_pending = stopped;
-    log_scan(stopped ? DEBUG_SCAN_COVERS_STOPPED : DEBUG_SCAN_COVERS_DONE,
-             stopped ? app.covers_album : outcome.covers.covers);
-    cover_cache_open(&app.covers, &app.library.library);
-    settle_screens(now_ms);
-    app.render_wanted = true;
+    app_wake();
+    toast_show(&app.toast, text, hal_clock_milliseconds());
 }
 
 CORE_COLD static void run_rescan(void)
@@ -2117,12 +2200,12 @@ void app_remember_dac(AppDacSettings settings)
         hal_audio_set_headphones(app.headphones.active);
         app.headphones_chosen = (uint8_t)(settings.headphones + 1);
     }
-    uint8_t rise = hal_audio_gain_rise_db((HalAudioGain)app.settings.settings.gain,
-                                          (HalAudioGain)settings.gain);
-    if (rise != 0) {
-        uint8_t wired = app.player.volume;
-        player_set_volume(&app.player, PLAYER_OUTPUT_WIRED,
-                          wired > rise ? (uint8_t)(wired - rise) : 0);
+    int change_db = hal_audio_gain_change_db((HalAudioGain)app.settings.settings.gain,
+                                             (HalAudioGain)settings.gain);
+    if (change_db != 0) {
+        player_set_volume(
+            &app.player, PLAYER_OUTPUT_WIRED,
+            headphone_audio_follow_gain(hal_audio_headphones(), app.player.volume, change_db));
         (void)player_save(&app.player);
         capture_settings();
     }
@@ -2297,6 +2380,9 @@ static void charge_step(uint32_t now_ms)
         render((FrameDrawer){.draw = draw_charge, .context = &frame}, true);
         light_after_first_frame();
     } else {
+        if (!app.display_on && app.covers_pending) {
+            continue_covers(now_ms);
+        }
         use_wanted_clock();
     }
 }
@@ -2504,6 +2590,10 @@ CORE_SEAM void app_step(void)
             run_rescan();
             return;
         }
+        if (app.covers_requested && !hal_input_waiting()) {
+            run_covers_manual();
+            return;
+        }
         if (app.language_requested) {
             app.language_requested = false;
             change_language(hal_clock_milliseconds());
@@ -2547,6 +2637,7 @@ CORE_SEAM void app_step(void)
         dispatch_key_events(now_ms);
     }
     if (app.power.standby_active) {
+        continue_covers(now_ms);
         update_power(now_ms);
         return;
     }
@@ -2623,13 +2714,17 @@ static bool marquee_step_reached(uint32_t now_ms)
     return true;
 }
 
-static void follow_marquees(uint32_t now_ms)
+static void follow_marquees(uint32_t now_ms, uint8_t rendered)
 {
     uint32_t wait_ms = marquee_watch_wait_ms();
-    app.marquee_due = wait_ms != MARQUEE_STILL;
-    app.marquee_due_ms = now_ms + wait_ms;
+    if (rendered == 0 || (rendered >> MARQUEE_BAND_TEXT & 1u) != 0) {
+        app.marquee_due = wait_ms != MARQUEE_STILL;
+        app.marquee_due_ms = now_ms + wait_ms;
+    }
     for (int band = 0; band < MARQUEE_BAND_COUNT; band++) {
-        app.bands[band] = marquee_watch_band((MarqueeBand)band);
+        if (rendered == 0 || (rendered >> band & 1u) != 0) {
+            app.bands[band] = marquee_watch_band((MarqueeBand)band);
+        }
     }
 }
 
@@ -2651,12 +2746,13 @@ static bool playback_view_rests(void)
            (screen == &screens->home.screen && !screens->home_art.cycling) ||
            screen == &screens->music.screen || screen == &settings->menu.screen ||
            screen == &settings->group_menu.screen ||
+           (screen == &screens->now_playing.screen && screen->full_screen) ||
            (screen == &screens->modules.views.mixtapes.screen && !mixtape_busy());
 }
 
 static void render_when_due(uint32_t now_ms, uint32_t started_us)
 {
-    if (!app.display_on) {
+    if (!app.display_on || !frame_pacer_due(&app.pacer, now_ms, true)) {
         return;
     }
     if (app.screens.now_playing.scrub.active) {
@@ -2668,16 +2764,18 @@ static void render_when_due(uint32_t now_ms, uint32_t started_us)
     bool quiet = !app.render_wanted && !urgent && app.pacer.fast_frames == 0;
     uint8_t mask = quiet && change != VIEW_FULL ? bands_for(stepped, change == VIEW_TIME) : 0;
     app.render_wanted |= change != VIEW_STILL || stepped;
-    if (!frame_pacer_due(&app.pacer, now_ms, urgent || app.render_wanted) ||
-        (quiet && !app.render_wanted && app.pacer.quiet_frames >= FRAME_PACER_IDLE_FRAMES &&
-         app.player.state == PLAYER_PLAYING && playback_view_rests())) {
+    if (!urgent && !app.render_wanted &&
+        (!frame_pacer_due(&app.pacer, now_ms, false) ||
+         (quiet && app.pacer.quiet_frames >= FRAME_PACER_IDLE_FRAMES &&
+          app.player.state == PLAYER_PLAYING && playback_view_rests()))) {
         return;
     }
     app.render_urgent = false;
     app.render_wanted = false;
     frame_stats_record(&app.update_stats, hal_clock_microseconds() - started_us);
     app.frame_sent = false;
-    app.band_mask = top_owned(now_ms) ? mask : 0;
+    uint8_t rendered = top_owned(now_ms) ? mask : 0;
+    app.band_mask = rendered;
     marquee_watch_start();
     render_frame();
     app.band_mask = 0;
@@ -2685,7 +2783,7 @@ static void render_when_due(uint32_t now_ms, uint32_t started_us)
     if (now_playing->scrub.active && top_screen() == &now_playing->screen) {
         now_playing->scrub.shown_ms = now_playing->scrub.target_ms;
     }
-    follow_marquees(now_ms);
+    follow_marquees(now_ms, rendered);
     frame_pacer_done(&app.pacer, now_ms, app.frame_sent, urgent);
     light_after_first_frame();
     frame_stats_record(&app.frame_stats, hal_clock_microseconds() - started_us);
